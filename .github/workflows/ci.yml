@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Validate HTML structure and inline scripts
+        run: |
+          python - <<'PY'
+          import os, pathlib, subprocess, tempfile
+          from html.parser import HTMLParser
+
+          class Validator(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.tags = set()
+                  self.scripts = []
+                  self._in_script = False
+                  self._buf = []
+              def handle_starttag(self, tag, attrs):
+                  self.tags.add(tag.lower())
+                  ad = dict(attrs)
+                  if tag.lower() == "script" and not ad.get("src"):
+                      t = (ad.get("type") or "").lower()
+                      if t in ("", "text/javascript", "application/javascript", "module"):
+                          self._in_script = True
+                          self._buf = []
+              def handle_data(self, data):
+                  if self._in_script:
+                      self._buf.append(data)
+              def handle_endtag(self, tag):
+                  if tag.lower() == "script" and self._in_script:
+                      self._in_script = False
+                      code = "".join(self._buf).strip()
+                      if code:
+                          self.scripts.append(code)
+
+          content = pathlib.Path("index.html").read_text(encoding="utf-8")
+          if "<!doctype html>" not in content[:200].lower():
+              raise SystemExit("Missing <!DOCTYPE html> declaration")
+          v = Validator()
+          v.feed(content)
+          required = {"html", "head", "body", "title"}
+          missing = required - v.tags
+          if missing:
+              raise SystemExit(f"Missing required tags: {sorted(missing)}")
+          for i, code in enumerate(v.scripts):
+              with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as f:
+                  f.write(code)
+                  tmp = f.name
+              try:
+                  res = subprocess.run(["node", "--check", tmp], capture_output=True, text=True)
+                  if res.returncode != 0:
+                      raise SystemExit(f"Inline script #{i} syntax error:\n{res.stderr}")
+              finally:
+                  os.unlink(tmp)
+          print(f"index.html valid; checked {len(v.scripts)} inline script block(s).")
+          PY
